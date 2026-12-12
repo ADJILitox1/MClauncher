@@ -1,0 +1,35 @@
+# 默认 Python 缓存 / 构建产物
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 用户配置和日志（不要发到仓库）
+config.json
+config.local.json
+logs/
+crash.log
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 发行包
+dist/
+build/
+*.spec
+
+# Minecraft 本体（万万别发！）
+versions/
+libraries/
+assets/
+runtime/
+mods/
+saves/
