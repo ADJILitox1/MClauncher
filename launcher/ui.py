@@ -118,6 +118,10 @@ class App(tk.Tk):
                 elif kind == "ui":
                     try:
                         payload()
+                    except tk.TclError as error:
+                        # 弹窗被用户关掉后，残留的回调会报 invalid command name，忽略就好
+                        if "invalid command name" not in str(error):
+                            self.log(tf("[界面] {}", error))
                     except Exception as error:  # noqa: BLE001
                         self.log(tf("[界面] {}", error))
                 elif kind == "refresh":
@@ -565,6 +569,8 @@ class InstallDialog(tk.Toplevel):
         self.transient(app)
         self.manifest = []
         self.busy = False
+        # 窗口被关掉后，后台线程可能还在跑，靠这个标记别再往已销毁的控件写东西
+        self._alive = True
 
         self.var_search = tk.StringVar()
         self.var_snapshots = tk.BooleanVar(value=False)
@@ -572,7 +578,20 @@ class InstallDialog(tk.Toplevel):
 
         self._build()
         _center_dialog(self, app)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
         threading.Thread(target=self._load_manifest, daemon=True).start()
+
+    def destroy(self):
+        self._alive = False
+        super().destroy()
+
+    def _post_log(self, message: str):
+        if self._alive:
+            self.app.post("log", message)
+
+    def _post_progress(self, *args):
+        if self._alive:
+            self.app.post("ui", lambda: self._progress(*args))
 
     def _build(self):
         top = tk.Frame(self, bg=C["bg"])
@@ -622,10 +641,13 @@ class InstallDialog(tk.Toplevel):
         try:
             data = net.fetch_manifest(self.app.cfg.get("mirror"))
             self.manifest = data.get("versions", [])
+            if not self._alive:
+                return
             self.app.post("ui", lambda: self.var_status.set(tf("共 {} 个版本可选", len(self.manifest))))
             self.app.post("ui", self._fill)
         except Exception as error:  # noqa: BLE001
-            self.app.post("ui", lambda: self.var_status.set(tf("获取版本列表失败：{}", error)))
+            if self._alive:
+                self.app.post("ui", lambda: self.var_status.set(tf("获取版本列表失败：{}", error)))
 
     def _fill(self):
         keyword = self.var_search.get().strip().lower()
@@ -670,8 +692,9 @@ class InstallDialog(tk.Toplevel):
         version_id = entry["id"]
         game_dir = self.app.cfg.get("game_dir")
         try:
-            self.app.post("log", tf("==== 开始安装 {} ====", version_id))
-            self.app.post("ui", lambda: self.var_status.set(t("正在获取版本信息…")))
+            self._post_log(tf("==== 开始安装 {} ====", version_id))
+            if self._alive:
+                self.app.post("ui", lambda: self.var_status.set(t("正在获取版本信息…")))
             version_json = net.fetch_version_json(entry["url"], self.app.cfg.get("mirror"))
             save_json(os.path.join(game_dir, "versions", version_id, version_id + ".json"), version_json)
 
@@ -679,18 +702,22 @@ class InstallDialog(tk.Toplevel):
                 game_dir,
                 mirror=self.app.cfg.get("mirror"),
                 threads=int(self.app.cfg.get("threads") or 8),
-                on_log=lambda msg: self.app.post("log", msg),
-                on_progress=lambda *args: self.app.post("ui", lambda a=args: self._progress(*a)),
+                on_log=self._post_log,
+                on_progress=self._post_progress,
             )
             installer.ensure_version(version_id, version_json)
-            self.app.post("log", tf("[完成] {} 安装完成", version_id))
+            self._post_log(tf("[完成] {} 安装完成", version_id))
             self.app.post("refresh", None)
-            self.app.post("ui", lambda: self._finish(tf("{} 安装完成，可以启动啦", version_id)))
+            if self._alive:
+                self.app.post("ui", lambda: self._finish(tf("{} 安装完成，可以启动啦", version_id)))
         except Exception as error:  # noqa: BLE001
-            self.app.post("log", tf("[错误] 安装 {} 失败：{}", version_id, error))
-            self.app.post("ui", lambda: self._finish(tf("安装失败：{}", error)))
+            self._post_log(tf("[错误] 安装 {} 失败：{}", version_id, error))
+            if self._alive:
+                self.app.post("ui", lambda: self._finish(tf("安装失败：{}", error)))
 
     def _progress(self, files, total_files, done_bytes, total_bytes, current):
+        if not self._alive:
+            return
         if total_bytes:
             self.progress["value"] = min(100.0, done_bytes * 100.0 / total_bytes)
         elif total_files:
@@ -702,6 +729,8 @@ class InstallDialog(tk.Toplevel):
         self.var_status.set(text)
 
     def _finish(self, message):
+        if not self._alive:
+            return
         self.busy = False
         self.btn_install.configure(state="normal", text=t("安装所选版本"), bg=C["accent"])
         self.var_status.set(message)
@@ -720,6 +749,8 @@ class ModsDialog(tk.Toplevel):
         self.transient(app)
         self.results = []
         self.busy = False
+        # 关窗后搜索结果/下载进度还在后台跑，靠这个标记别再碰已销毁的控件
+        self._alive = True
 
         self.var_search = tk.StringVar()
         self.var_status = tk.StringVar(value=t("正在搜索…"))
@@ -728,7 +759,20 @@ class ModsDialog(tk.Toplevel):
 
         self._build()
         _center_dialog(self, app)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
         threading.Thread(target=self._search_worker, args=("",), daemon=True).start()
+
+    def destroy(self):
+        self._alive = False
+        super().destroy()
+
+    def _post_log(self, message: str):
+        if self._alive:
+            self.app.post("log", message)
+
+    def _post_status(self, message: str):
+        if self._alive:
+            self.app.post("ui", lambda: self.var_status.set(message))
 
     def _target(self):
         """根据左侧选中的版本，推断该搜哪个游戏版本、哪个加载器的模组。"""
@@ -801,11 +845,14 @@ class ModsDialog(tk.Toplevel):
         try:
             data = mods.search(keyword, self.mc_version, self.loader)
             hits = data.get("hits") or []
-            self.app.post("ui", lambda: self._fill(hits))
+            if self._alive:
+                self.app.post("ui", lambda: self._fill(hits))
         except Exception as error:  # noqa: BLE001
-            self.app.post("ui", lambda: self.var_status.set(tf("搜索失败：{}", error)))
+            self._post_status(tf("搜索失败：{}", error))
 
     def _fill(self, hits):
+        if not self._alive:
+            return
         self.results = hits
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -843,29 +890,36 @@ class ModsDialog(tk.Toplevel):
         title = hit.get("title") or hit.get("slug") or ""
         project_id = hit.get("project_id") or hit.get("slug")
         try:
-            self.app.post("ui", lambda: self.var_status.set(tf("正在下载 {} …", title)))
+            self._post_status(tf("正在下载 {} …", title))
             filename = mods.install(
                 self.app.cfg.get("game_dir"), project_id, self.mc_version, self.loader,
-                on_progress=lambda done, total: self.app.post(
-                    "ui", lambda: self._file_progress(done, total)),
+                on_progress=self._file_progress,
             )
             if not filename:
-                self.app.post("ui", lambda: self._finish(
-                    tf("这个模组没有适配 {} 的文件", self.mc_version or "?")))
+                if self._alive:
+                    self.app.post("ui", lambda: self._finish(
+                        tf("这个模组没有适配 {} 的文件", self.mc_version or "?")))
                 return
-            self.app.post("log", tf("[完成] 模组已放进 mods 文件夹：{}", filename))
-            self.app.post("ui", lambda: self._finish(tf("已安装：{}", filename)))
+            self._post_log(tf("[完成] 模组已放进 mods 文件夹：{}", filename))
+            if self._alive:
+                self.app.post("ui", lambda: self._finish(tf("已安装：{}", filename)))
         except Exception as error:  # noqa: BLE001
-            self.app.post("log", tf("[错误] 下载模组失败：{}", error))
-            self.app.post("ui", lambda: self._finish(tf("下载失败：{}", error)))
+            self._post_log(tf("[错误] 下载模组失败：{}", error))
+            if self._alive:
+                self.app.post("ui", lambda: self._finish(tf("下载失败：{}", error)))
 
     def _file_progress(self, done, total):
+        if not self._alive:
+            return
         if total:
-            self.var_status.set(f"{net.human_size(done)} / {net.human_size(total)}")
+            text = f"{net.human_size(done)} / {net.human_size(total)}"
         else:
-            self.var_status.set(net.human_size(done))
+            text = net.human_size(done)
+        self.app.post("ui", lambda: self.var_status.set(text))
 
     def _finish(self, message):
+        if not self._alive:
+            return
         self.busy = False
         self.btn_install.configure(state="normal", text=t("安装所选模组"), bg=C["accent"])
         self.var_status.set(message)
